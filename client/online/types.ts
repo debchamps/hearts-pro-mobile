@@ -142,7 +142,7 @@ export interface OnlineApi {
   getSnapshot(input: { matchId: string; seat?: number }): Promise<GameStateDelta>;
   subscribeToMatch(input: { matchId: string; sinceEventId?: number; sinceRevision?: number; seat?: number; subscriptionId?: string }): Promise<MatchSubscriptionResult>;
   unsubscribeFromMatch(input: { matchId: string; subscriptionId: string }): Promise<{ ok: boolean }>;
-  timeoutMove(input: { matchId: string }): Promise<GameStateDelta>;
+  timeoutMove(input: { matchId: string; expectedRevision?: number }): Promise<GameStateDelta>;
   endMatch(input: { matchId: string }): Promise<MatchResult>;
   updateCoins(input: { playFabId: string; delta: number }): Promise<{ coins: number }>;
   reconnect(input: ReconnectPayload): Promise<{ seat: number; delta: GameStateDelta }>;
