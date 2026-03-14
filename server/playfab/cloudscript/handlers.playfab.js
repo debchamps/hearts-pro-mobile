@@ -1848,6 +1848,23 @@ handlers.submitMove = function(args, context) {
       reason: 'REVISION_MISMATCH'
     };
   }
+  // Turn validation: reject if it's not the submitting player's turn
+  if (match.turnIndex !== args.seat) {
+    appendSyncDebug(match.matchId, 'submitMove.wrongTurn', {
+      expectedSeat: args.seat,
+      actualTurn: match.turnIndex,
+      revision: match.revision,
+      cardId: args.cardId
+    });
+    return {
+      matchId: match.matchId,
+      revision: match.revision,
+      changed: {},
+      serverTimeMs: Date.now(),
+      result: 'REJECTED_CONFLICT',
+      reason: 'WRONG_TURN'
+    };
+  }
   var beforeRevision = match.revision;
   var beforeTrickCount = match.currentTrick.length;
   applyMove(match, args.seat, args.cardId, false);
@@ -2056,8 +2073,51 @@ handlers.unsubscribeFromMatch = function(args) {
 };
 
 handlers.timeoutMove = function(args, context) {
-  var match = getMatchForWrite(args.matchId, context);
+  var expectedRevision = typeof args.expectedRevision === 'number' ? args.expectedRevision : null;
+  var match = getMatchForWrite(args.matchId, context, expectedRevision);
   var before = cloneState(match);
+
+  // ── Revision-based consistency guard ──
+  // Prevents stale-read races where two clients fire timeout concurrently
+  // and the server loads an older revision from eventually-consistent storage.
+  if (expectedRevision !== null && expectedRevision !== match.revision) {
+    if (expectedRevision > match.revision) {
+      // Client is ahead of what server loaded — storage replication lag
+      appendSyncDebug(match.matchId, 'timeoutMove.readBehind', {
+        expectedRevision: expectedRevision,
+        loadedRevision: match.revision,
+        turnIndex: match.turnIndex
+      });
+      return {
+        matchId: match.matchId,
+        revision: match.revision,
+        changed: {},
+        serverTimeMs: Date.now(),
+        result: 'RETRY_LATER',
+        reason: 'READ_BEHIND'
+      };
+    }
+    // Client is behind — return current state so client can resync
+    appendSyncDebug(match.matchId, 'timeoutMove.revisionMismatch', {
+      expectedRevision: expectedRevision,
+      serverRevision: match.revision,
+      turnIndex: match.turnIndex
+    });
+    return deltaFor(match, buildChangedState(before, match));
+  }
+
+  // ── Idempotency guard ──
+  // Prevent duplicate timeout processing on the same turn at the same revision.
+  // This stops concurrent timeout calls from both clients from double-advancing.
+  var timeoutKey = match.revision + ':' + match.turnIndex;
+  if (match._lastTimeoutKey === timeoutKey) {
+    appendSyncDebug(match.matchId, 'timeoutMove.duplicateSkipped', {
+      revision: match.revision,
+      turnIndex: match.turnIndex
+    });
+    return deltaFor(match, buildChangedState(before, match));
+  }
+
   var nowMs = Date.now();
   var deadlineMs = Number(match.turnDeadlineMs || 0);
   if (!isFinite(deadlineMs) || deadlineMs <= 0) deadlineMs = 0;
@@ -2081,6 +2141,10 @@ handlers.timeoutMove = function(args, context) {
       suspiciousFutureServerTime: suspiciousFutureServerTime
     });
   }
+
+  // Mark this timeout as processed to prevent duplicate processing
+  match._lastTimeoutKey = timeoutKey;
+
   var turnSeat = match.turnIndex;
 
   // Handle timeout during BIDDING phase
@@ -2124,12 +2188,42 @@ handlers.timeoutMove = function(args, context) {
   // Handle timeout during PLAYING phase
   var isHumanTurn = !isSeatBotOrDisconnected(match, turnSeat);
   if (isHumanTurn && match.gameType === 'CALLBREAK' && match.autoMoveOnTimeoutBySeat[turnSeat] === false) {
+    // Mark the player as disconnected
     if (match.players && match.players[turnSeat]) {
       match.players[turnSeat].disconnected = true;
       match.players[turnSeat].disconnectedAt = Date.now();
     }
     bump(match);
     EventDispatcher.emit(match, 'PLAYER_DISCONNECTED', turnSeat, { players: match.players, turnIndex: match.turnIndex });
+    // Now auto-play a card for the newly-disconnected seat so the game advances.
+    // Without this, the game loops on the same turn because runServerTurnChain
+    // re-checks isSeatBotOrDisconnected but the turn hasn't advanced yet.
+    var disconnectCard = chooseSafeBotCardId(match, turnSeat);
+    if (disconnectCard) {
+      var beforeTrickCountDC = match.currentTrick.length;
+      applyMove(match, turnSeat, disconnectCard, true);
+      bump(match);
+      EventDispatcher.emit(match, 'CARD_PLAYED', turnSeat, {
+        hands: match.hands,
+        currentTrick: match.currentTrick,
+        turnIndex: match.turnIndex,
+        lastCompletedTrick: match.lastCompletedTrick
+      });
+      if (beforeTrickCountDC === 3) {
+        EventDispatcher.emit(match, 'TRICK_COMPLETED', turnSeat, {
+          lastCompletedTrick: match.lastCompletedTrick,
+          scores: match.scores,
+          tricksWon: match.tricksWon,
+          trickWins: match.tricksWon
+        });
+      }
+      if (match.status === 'COMPLETED') {
+        EventDispatcher.emit(match, 'ROUND_COMPLETED', turnSeat, { scores: match.scores, tricksWon: match.tricksWon, trickWins: match.tricksWon });
+        EventDispatcher.emit(match, 'MATCH_COMPLETED', turnSeat, { status: match.status, scores: match.scores, tricksWon: match.tricksWon, trickWins: match.tricksWon });
+      } else {
+        EventDispatcher.emit(match, 'TURN_CHANGED', match.turnIndex, { turnIndex: match.turnIndex, turnDeadlineMs: match.turnDeadlineMs, phase: match.phase });
+      }
+    }
     runServerTurnChain(match, match.revision);
   } else {
     var beforeTrickCount = match.currentTrick.length;

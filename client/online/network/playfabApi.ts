@@ -133,7 +133,7 @@ class PlayFabCloudScriptApi implements OnlineApi {
     return this.call<{ ok: boolean }>('unsubscribeFromMatch', input);
   }
 
-  timeoutMove(input: { matchId: string }) {
+  timeoutMove(input: { matchId: string; expectedRevision?: number }) {
     return this.call<GameStateDelta>('timeoutMove', input);
   }
 

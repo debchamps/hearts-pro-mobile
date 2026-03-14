@@ -556,8 +556,9 @@ export class MultiplayerService {
           dlog(`fullSync: state changed rev=${this.state.revision} phase=${this.state.phase} status=${this.state.status}`);
           this.notify([]);
           this.lastProgressMs = Date.now();
-        } else if (this.state.status === 'PLAYING' && Date.now() - this.lastProgressMs > 45_000) {
-          dlog('fullSync: stalled state detected, forcing resubscribe+resync');
+        } else if (this.state.status === 'PLAYING' && Date.now() - this.lastProgressMs > 30_000) {
+          const stalledSec = ((Date.now() - this.lastProgressMs) / 1000).toFixed(1);
+          dlog(`fullSync: stalled state detected (${stalledSec}s no progress) rev=${this.state.revision} turn=${this.state.turnIndex} phase=${this.state.phase}, forcing resubscribe+resync`);
           this.subscriptionId = null;
           await this.resyncSnapshot(2);
           await this.tryResubscribe();
@@ -712,6 +713,14 @@ export class MultiplayerService {
             !msg.includes('No progress') &&
             !msg.includes('ServerReject:')) throw e;
 
+        // Wrong turn: our local state is out of sync with server's turn order
+        if (msg.includes('WRONG_TURN')) {
+          dlog(`submitMove: WRONG_TURN detected, resyncing`);
+          await this.resyncSnapshot(1);
+          this.notify([]);
+          return this.state!;
+        }
+
         const isReadBehind = msg.includes('ServerReject:RETRY_LATER:READ_BEHIND');
         const isConflict   = msg.includes('ServerReject:REJECTED_CONFLICT:');
 
@@ -746,8 +755,9 @@ export class MultiplayerService {
       }
     }
 
-    // Avoid surfacing a hard error screen for transient no-progress races.
-    dlog('submitMove: no progress after retries, returning latest snapshot');
+    // After all retries exhausted, resync one final time and return current state.
+    dlog('submitMove: exhausted retries, returning latest snapshot');
+    await this.resyncSnapshot(1);
     this.notify([]);
     return this.state!;
   }
@@ -846,8 +856,26 @@ export class MultiplayerService {
     dlog(`forceTimeout matchId=${this.matchId} rev=${beforeRev} phase=${this.state.phase} turn=${beforeTurn}`);
     try {
       const api = await this.ensureApi();
-      const delta = await api.timeoutMove({ matchId: this.matchId });
-      this.state = applyDelta(this.state, delta);
+      const delta = await api.timeoutMove({
+        matchId: this.matchId,
+        expectedRevision: this.state.revision,
+      }) as any;
+
+      // Handle READ_BEHIND: server loaded stale state, resync and retry once
+      if (delta && typeof delta.result === 'string' && delta.result === 'RETRY_LATER') {
+        dlog(`timeout READ_BEHIND serverRev=${delta.revision} localRev=${beforeRev}, resyncing`);
+        await new Promise((r) => setTimeout(r, 600));
+        await this.resyncSnapshot(1);
+        // Retry with fresh revision
+        const retryDelta = await api.timeoutMove({
+          matchId: this.matchId!,
+          expectedRevision: this.state!.revision,
+        });
+        this.state = applyDelta(this.state, retryDelta);
+      } else {
+        this.state = applyDelta(this.state, delta);
+      }
+
       dlog(`timeout OK rev=${this.state!.revision} phase=${this.state!.phase} turn=${this.state!.turnIndex}`);
       if (this.state!.revision > beforeRev) this.lastProgressMs = Date.now();
       if (this.state!.revision === beforeRev && this.state!.turnIndex === beforeTurn) {
